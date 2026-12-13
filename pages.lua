@@ -30,14 +30,38 @@ return function(ctx)
             "Auto opens scope, aims at highest-value reachable animal & shoots",
             function(state)
                 if state then
+                    if States.autoIndex then
+                        States.autoIndex = false
+                        if ctx._setAutoIndexVisual then
+                            pcall(ctx._setAutoIndexVisual, false)
+                        end
+                    end
                     if Logic.MinimizeMenuOnPC then
                         Logic.MinimizeMenuOnPC()
                     end
-                elseif Logic.OnAutoSnipeStopped then
+                elseif not States.autoIndex and Logic.OnAutoSnipeStopped then
                     Logic.OnAutoSnipeStopped(true)
                 end
             end)
         ctx._setAutoSnipeVisual = setAutoSnipeVisual
+        local _, _, setAutoIndexVisual = CreateToggle(snipeContent, "Auto Index Animals", "autoIndex",
+            "Hunts only unindexed animals up to your current max reachable arena",
+            function(state)
+                if state then
+                    if States.autoSnipe then
+                        States.autoSnipe = false
+                        if ctx._setAutoSnipeVisual then
+                            pcall(ctx._setAutoSnipeVisual, false)
+                        end
+                    end
+                    if Logic.MinimizeMenuOnPC then
+                        Logic.MinimizeMenuOnPC()
+                    end
+                elseif not States.autoSnipe and Logic.OnAutoSnipeStopped then
+                    Logic.OnAutoSnipeStopped(true)
+                end
+            end)
+        ctx._setAutoIndexVisual = setAutoIndexVisual
         CreateDropdown(snipeContent, "Snipe Mode", Data.SNIPE_MODES, "snipeMode")
         CreateInfoText(snipeContent, "Quick Stop",
             "Click [STOP] on the scope bar, press [X], or step off the line to stop.")

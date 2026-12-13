@@ -97,7 +97,7 @@ return function(ctx)
     -- ====================== SEARCH KEYWORDS ======================
     ctx.SEARCH_ITEMS = {
         {"snipe", "Automation"}, {"auto", "Automation"}, {"hunt", "Automation"},
-        {"gun", "Automation"}, {"farm", "Automation"}, {"afk", "Automation"},
+        {"index", "Automation"}, {"gun", "Automation"}, {"farm", "Automation"}, {"afk", "Automation"},
         {"bounty", "Automation"}, {"quest", "Automation"}, {"reward", "Automation"},
         {"inventory", "Inventory"}, {"sell", "Inventory"}, {"pet", "Inventory"},
         {"equip", "Inventory"}, {"teleport", "Inventory"}, {"shop", "Inventory"},
@@ -108,7 +108,7 @@ return function(ctx)
 
     -- ====================== ACTIVE LOOPS TRACKING ======================
     ctx.ACTIVE_LOOP_KEYS = {
-        "autoSnipe", "autoSell", "autoEquipBest", "autoBuyGun",
+        "autoSnipe", "autoIndex", "autoSell", "autoEquipBest", "autoBuyGun",
         "autoUpgradeFarm", "autoAfkUpgrade", "autoAfkBoost", "autoClaimRewards",
         "espAnimals", "espPlayers",
         "fly", "lockWalkSpeed", "lockJumpPower", "infiniteJump",
@@ -116,6 +116,7 @@ return function(ctx)
     }
     ctx.ACTIVE_LOOP_LABELS = {
         autoSnipe         = "Auto Snipe",
+        autoIndex         = "Auto Index",
         autoSell          = "Auto Sell All",
         autoEquipBest     = "Auto Equip Best",
         autoBuyGun        = "Auto Buy Gun",
@@ -217,6 +218,7 @@ return function(ctx)
     ctx.States = {
         -- Snipe Automation
         autoSnipe          = false,
+        autoIndex          = false,
         snipeMode          = "Fast (Stay in Scope)",
         autoStandScopeLine = true,
         snipeStage         = "Auto (Max Reach)",

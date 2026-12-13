@@ -382,6 +382,10 @@ return function(ctx)
         return tostring(States.snipeMode or ""):find("Cinematic", 1, true) ~= nil
     end
 
+    local function isSnipingActive()
+        return States.autoSnipe == true or States.autoIndex == true
+    end
+
     local function getAnimalDisplayMeta(animalName)
         local shown = tostring(animalName or "Unknown")
         local tier  = "Common"
@@ -436,6 +440,126 @@ return function(ctx)
     local sessionCatchCount      = 0
     local sessionCatchCash       = 0
     local lastCaughtText         = "-"
+
+    -- Auto Index state
+    local optimisticUnlockedUntil = {}
+    local lastUnlockedRaw         = nil
+    local cachedUnlockedSet       = {}
+    local cachedAnimalsByStage    = nil
+    local cachedRegularAnimalSet  = nil
+    local lastAutoIndexMaxStage   = nil
+    local indexWatchOffset        = 0
+    local lastIndexBatchSig       = ""
+    local noIndexTargetSince      = nil
+    local wasIndexMode            = false
+    local INDEX_BATCH_SIZE        = 4
+
+    local function getRegularAnimalsByStage()
+        if cachedAnimalsByStage then
+            return cachedAnimalsByStage, cachedRegularAnimalSet
+        end
+        local byStage = {}
+        local regSet = {}
+        if Creatures_m and Creatures_m.index and Eggs_m and Eggs_m.stageOf then
+            local ok, list = pcall(Creatures_m.index)
+            if ok and type(list) == "table" then
+                for _, c in ipairs(list) do
+                    if type(c) == "table" and type(c.name) == "string" and c.name ~= "" and c.tier ~= "Mystery" then
+                        local hunted = true
+                        if AnimalIndex_m and AnimalIndex_m.hunted then
+                            local okH, hRes = pcall(AnimalIndex_m.hunted, c)
+                            if okH then hunted = (hRes == true) end
+                        end
+                        if hunted then
+                            local okS, stg = pcall(Eggs_m.stageOf, c.name)
+                            if okS and type(stg) == "number" and stg >= 1 then
+                                byStage[stg] = byStage[stg] or {}
+                                table.insert(byStage[stg], c.name)
+                                regSet[c.name] = stg
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if next(byStage) ~= nil then
+            cachedAnimalsByStage = byStage
+            cachedRegularAnimalSet = regSet
+        end
+        return byStage, regSet
+    end
+
+    local function getUnlockedAnimalsSet()
+        local raw = (player and player:GetAttribute("UnlockedAnimals")) or ""
+        if raw ~= lastUnlockedRaw then
+            lastUnlockedRaw = raw
+            local set = {}
+            if AnimalIndex_m and AnimalIndex_m.unlocked then
+                local ok, res = pcall(AnimalIndex_m.unlocked, player)
+                if ok and type(res) == "table" then
+                    set = res
+                end
+            else
+                for name in string.gmatch(raw, "[^,]+") do
+                    set[name] = true
+                end
+            end
+            cachedUnlockedSet = set
+        end
+        return cachedUnlockedSet
+    end
+
+    function Logic.IsAnimalUnindexed(animalName)
+        if type(animalName) ~= "string" or animalName == "" or animalName == "Mystery" then
+            return false
+        end
+        local _, regSet = getRegularAnimalsByStage()
+        if regSet and next(regSet) ~= nil and not regSet[animalName] then
+            return false
+        end
+        local set = getUnlockedAnimalsSet()
+        if set[animalName] then
+            return false
+        end
+        local optUntil = optimisticUnlockedUntil[animalName]
+        if optUntil then
+            if os.clock() < optUntil then
+                return false
+            end
+            optimisticUnlockedUntil[animalName] = nil
+        end
+        return true
+    end
+
+    function Logic.GetIndexProgress(maxStage)
+        maxStage = tonumber(maxStage) or Logic.GetMaxReachableStage()
+        local byStage = getRegularAnimalsByStage()
+        local incompleteStages = {}
+        local missingByStage = {}
+        local totalCount = 0
+        local unlockedCount = 0
+
+        for s = 1, maxStage do
+            local list = byStage[s]
+            if list and #list > 0 then
+                local stageMissing = 0
+                for _, name in ipairs(list) do
+                    totalCount = totalCount + 1
+                    if Logic.IsAnimalUnindexed(name) then
+                        stageMissing = stageMissing + 1
+                    else
+                        unlockedCount = unlockedCount + 1
+                    end
+                end
+                if stageMissing > 0 then
+                    table.insert(incompleteStages, s)
+                    missingByStage[s] = stageMissing
+                end
+            end
+        end
+
+        return incompleteStages, totalCount, unlockedCount, (totalCount - unlockedCount), missingByStage
+    end
 
     -- ====================== LIVE SNIPE STATUS HUD PILL ======================
     local oldSnipeHud = playerGui:FindFirstChild("MiracleHubSnipeHud")
@@ -572,7 +696,7 @@ return function(ctx)
         if ctx.isMobile then return end
         task.delay(0.20, function()
             if _G._MiracleHubSession ~= SESSION then return end
-            if not States.autoSnipe then return end
+            if not isSnipingActive() then return end
 
             local screenGui = ctx.ScreenGui or (playerGui and playerGui:FindFirstChild("MiracleHub"))
             local mainFrame = ctx.MainFrame or (screenGui and screenGui:FindFirstChild("MainFrame"))
@@ -581,7 +705,7 @@ return function(ctx)
             -- Wait out bootstrap's 0.45s restore completion delay if menu was just restored
             if ctx.isMinimized and mainFrame and mainFrame.Visible and not (pill and pill.Visible) then
                 task.wait(0.28)
-                if _G._MiracleHubSession ~= SESSION or not States.autoSnipe then return end
+                if _G._MiracleHubSession ~= SESSION or not isSnipingActive() then return end
             end
 
             if ctx.isMinimized then return end
@@ -633,6 +757,9 @@ return function(ctx)
         currentAimDir = nil
         isAimLocked = false
         pressLineSeenAt = nil
+        lastAutoIndexMaxStage = nil
+        lastIndexBatchSig = ""
+        noIndexTargetSince = nil
         if pillFrame and pillFrame.Parent then
             pillFrame.Visible = false
         end
@@ -651,28 +778,35 @@ return function(ctx)
     end
 
     function Logic.StopAutoSnipe(reason, exitScopeToo)
-        if not States.autoSnipe then return end
+        if not isSnipingActive() then return end
+        local modeTitle = States.autoIndex and "Auto Index" or "Auto Snipe"
         States.autoSnipe = false
+        States.autoIndex = false
         if ctx._setAutoSnipeVisual then
             pcall(ctx._setAutoSnipeVisual, false)
         end
+        if ctx._setAutoIndexVisual then
+            pcall(ctx._setAutoIndexVisual, false)
+        end
         Logic.OnAutoSnipeStopped(exitScopeToo ~= false)
         if reason then
-            Notify("Auto Snipe", reason, Colors.Warning, 3)
+            Notify(modeTitle, reason, Colors.Warning, 3)
         end
     end
 
     stopBtn.Activated:Connect(function()
         if _G._MiracleHubSession ~= SESSION then return end
-        Logic.StopAutoSnipe("Auto Snipe stopped.", true)
+        local label = States.autoIndex and "Auto Index" or "Auto Snipe"
+        Logic.StopAutoSnipe(label .. " stopped.", true)
     end)
 
     local snipeKeyConn = UserInputService.InputBegan:Connect(function(input, _processed)
         if _G._MiracleHubSession ~= SESSION then return end
-        if not States.autoSnipe then return end
+        if not isSnipingActive() then return end
         if UserInputService:GetFocusedTextBox() then return end
         if input.KeyCode == Enum.KeyCode.X then
-            Logic.StopAutoSnipe("Auto Snipe stopped [X].", true)
+            local label = States.autoIndex and "Auto Index" or "Auto Snipe"
+            Logic.StopAutoSnipe(label .. " stopped [X].", true)
         end
     end)
 
@@ -683,7 +817,7 @@ return function(ctx)
                 if scopeChangedConn then scopeChangedConn:Disconnect() end
                 return
             end
-            if not States.autoSnipe then return end
+            if not isSnipingActive() then return end
             if active then
                 scopeEnteredInSession = true
                 return
@@ -711,8 +845,9 @@ return function(ctx)
             if not inCutscene and not inEvent and not dead then
                 task.defer(function()
                     local stillCutscene = ShotCutscene_m and ShotCutscene_m.isPlaying and ShotCutscene_m.isPlaying()
-                    if States.autoSnipe and not stillCutscene then
-                        Logic.StopAutoSnipe("Exited scope — Auto Snipe turned OFF.", false)
+                    if isSnipingActive() and not stillCutscene then
+                        local label = States.autoIndex and "Auto Index" or "Auto Snipe"
+                        Logic.StopAutoSnipe("Exited scope — " .. label .. " turned OFF.", false)
                     end
                 end)
             end
@@ -935,7 +1070,7 @@ return function(ctx)
             Logic.EnsureGunEquipped()
         end
 
-        local isAutoStage = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        local isAutoStage = States.autoIndex or ((States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)")
         if isAutoStage and ScopeUse then
             local curUse = tonumber(player:GetAttribute("ScopeUse"))
             if curUse and curUse < 0.999 then
@@ -944,7 +1079,7 @@ return function(ctx)
             end
         end
 
-        if not States.autoSnipe then return false end
+        if not isSnipingActive() then return false end
 
         if States.autoStandScopeLine and player:GetAttribute("OnScopeLine") ~= true then
             local linePos, lineFacing = Data.LOCATIONS.ScopeLine, Vector3.new(0, 0, 1)
@@ -961,13 +1096,13 @@ return function(ctx)
 
             local waitStart = os.clock()
             while os.clock() - waitStart < 0.9 do
-                if not States.autoSnipe then return false end
+                if not isSnipingActive() then return false end
                 if player:GetAttribute("OnScopeLine") == true then break end
                 task.wait(0.08)
             end
         end
 
-        if not States.autoSnipe then return false end
+        if not isSnipingActive() then return false end
 
         if Scope_m and Scope_m.isActive then
             local okS, active = pcall(Scope_m.isActive)
@@ -1020,7 +1155,7 @@ return function(ctx)
             end
         end
 
-        return States.autoSnipe == true
+        return isSnipingActive()
     end
 
     local cachedTierStages = nil
@@ -1109,22 +1244,10 @@ return function(ctx)
         return batch[1]
     end
 
-    local function pollReachableStages()
-        if not HerdList then return end
-        local maxStage = Logic.GetSelectedStageIndex()
-        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
-        local _, activeList = buildSelectedSet(States.selectedTiers)
-        local stagesToPoll = (#activeList > 0 or not isAuto)
-            and getCandidateStagesForFilter(maxStage)
-            or nil
-
-        if not stagesToPoll then
-            stagesToPoll = {}
-            for sIdx = maxStage, 1, -1 do
-                table.insert(stagesToPoll, sIdx)
-            end
+    local function pollStagesList(stagesToPoll)
+        if not HerdList or type(stagesToPoll) ~= "table" or #stagesToPoll == 0 then
+            return stagesToPoll, 0
         end
-
         local pending = 0
         local results = {}
         local totalCount = 0
@@ -1161,15 +1284,36 @@ return function(ctx)
         return stagesToPoll, totalCount
     end
 
+    local function pollReachableStages()
+        if not HerdList then return end
+        local maxStage = Logic.GetSelectedStageIndex()
+        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+        local _, activeList = buildSelectedSet(States.selectedTiers)
+        local stagesToPoll = (#activeList > 0 or not isAuto)
+            and getCandidateStagesForFilter(maxStage)
+            or nil
+
+        if not stagesToPoll then
+            stagesToPoll = {}
+            for sIdx = maxStage, 1, -1 do
+                table.insert(stagesToPoll, sIdx)
+            end
+        end
+
+        return pollStagesList(stagesToPoll)
+    end
+
     local function selectBestTarget()
         local now = os.clock()
         local serverNow = workspace:GetServerTimeNow()
         local laneLimitX = ((Herd_m and tonumber(Herd_m.LeftX)) or 37) - 1.2
         local modelsById = getHerdViewModelsById()
 
-        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
-        local wantedStage = Logic.GetSelectedStageIndex()
+        local indexMode = (States.autoIndex == true)
+        local isAuto = indexMode or ((States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)")
+        local wantedStage = indexMode and Logic.GetMaxReachableStage() or Logic.GetSelectedStageIndex()
         local curId = currentTarget and currentTarget.Id or nil
+        local remCd = math.max(0, nextAllowedShotAt - now)
 
         local bestEntry = nil
         local bestModel = nil
@@ -1181,11 +1325,14 @@ return function(ctx)
 
         for id, entry in pairs(herdEntriesById) do
             local stg = tonumber(entry.Stage) or 1
-            local stageAllowed = isAuto and (stg <= wantedStage) or (stg == wantedStage)
+            local stageAllowed = isAuto and (stg >= 1 and stg <= wantedStage) or (stg == wantedStage)
+            local passesModeFilter = indexMode
+                and Logic.IsAnimalUnindexed(entry.Name)
+                or (not indexMode and Logic.PassesAnimalFilter(entry))
             if stageAllowed
                 and not deadHerdIds[id]
                 and (tempSkipUntil[id] or 0) <= now
-                and Logic.PassesAnimalFilter(entry)
+                and passesModeFilter
             then
                 local poseNow = nil
                 local poseSoon = nil
@@ -1219,16 +1366,32 @@ return function(ctx)
                             local centerScore = -math.abs(pos.X)
 
                             local isBetter = false
-                            if cash ~= bestCash then
-                                isBetter = cash > bestCash
-                            elseif tierRank ~= bestTierRank then
-                                isBetter = tierRank > bestTierRank
-                            elseif stg ~= bestStage then
-                                isBetter = stg > bestStage
-                            elseif stick ~= bestStick then
-                                isBetter = stick > bestStick
+                            if indexMode then
+                                if remCd <= 0.35 and stick ~= bestStick then
+                                    isBetter = stick > bestStick
+                                elseif tierRank ~= bestTierRank then
+                                    isBetter = tierRank > bestTierRank
+                                elseif cash ~= bestCash then
+                                    isBetter = cash > bestCash
+                                elseif stick ~= bestStick then
+                                    isBetter = stick > bestStick
+                                elseif stg ~= bestStage then
+                                    isBetter = stg > bestStage
+                                else
+                                    isBetter = centerScore > bestCenterScore
+                                end
                             else
-                                isBetter = centerScore > bestCenterScore
+                                if cash ~= bestCash then
+                                    isBetter = cash > bestCash
+                                elseif tierRank ~= bestTierRank then
+                                    isBetter = tierRank > bestTierRank
+                                elseif stg ~= bestStage then
+                                    isBetter = stg > bestStage
+                                elseif stick ~= bestStick then
+                                    isBetter = stick > bestStick
+                                else
+                                    isBetter = centerScore > bestCenterScore
+                                end
                             end
 
                             if isBetter then
@@ -1256,7 +1419,7 @@ return function(ctx)
             pcall(function() RunService:UnbindFromRenderStep(AUTO_AIM_STEP_NAME) end)
             return
         end
-        if not States.autoSnipe or not currentTarget then
+        if not isSnipingActive() or not currentTarget then
             isAimLocked = false
             return
         end
@@ -1363,6 +1526,9 @@ return function(ctx)
                 end
             end
             if shooterId == player.UserId then
+                if type(animalName) == "string" and animalName ~= "" then
+                    optimisticUnlockedUntil[animalName] = os.clock() + 6.0
+                end
                 local killedStage = (herdId and shotStageByHerdId[herdId]) or Logic.GetSelectedStageIndex()
                 local lockDur = States.snipeDelay or 4.1
                 if Herd_m and Herd_m.killLockFor then
@@ -1383,7 +1549,7 @@ return function(ctx)
                 sessionCatchCash  = sessionCatchCash + (cashVal or 0)
                 lastCaughtText    = string.format("%s ($%s)", shownName, formatCompactCash(cashVal))
 
-                if States.autoSnipe and not isCinematicSnipeMode() then
+                if isSnipingActive() and not isCinematicSnipeMode() then
                     pulseHuntHitMarker(true)
                     local tags = {}
                     if type(mutation) == "string" and #mutation > 0 then
@@ -1393,8 +1559,9 @@ return function(ctx)
                         table.insert(tags, string.format("%.1fx", size))
                     end
                     local tagStr = #tags > 0 and (" • " .. table.concat(tags, " ")) or ""
+                    local titlePrefix = States.autoIndex and "Indexed" or "Caught"
                     Notify(
-                        string.format("Caught #%d • %s", sessionCatchCount, tierName),
+                        string.format("%s #%d • %s", titlePrefix, sessionCatchCount, tierName),
                         string.format("%s%s — $%s/s", shownName, tagStr, formatCompactCash(cashVal)),
                         tierColor,
                         3
@@ -1411,7 +1578,7 @@ return function(ctx)
                 return
             end
             local now = os.clock()
-            if States.autoSnipe and reason ~= "Wait" then
+            if isSnipingActive() and reason ~= "Wait" then
                 pulseHuntHitMarker(false)
             end
             if reason == "Wait" then
@@ -1450,14 +1617,30 @@ return function(ctx)
 
     task.spawn(function()
         while _G._MiracleHubSession == SESSION do
-            if States.autoSnipe and HerdList and HerdShoot then
+            if isSnipingActive() and HerdList and HerdShoot then
+                local indexModeNow = (States.autoIndex == true)
                 if not wasAutoSniping then
                     wasAutoSniping = true
+                    wasIndexMode = indexModeNow
                     scopeEnteredInSession = false
                     sessionCatchCount = 0
                     sessionCatchCash = 0
                     lastCaughtText = "-"
+                    lastAutoIndexMaxStage = nil
+                    indexWatchOffset = 0
+                    lastIndexBatchSig = ""
+                    noIndexTargetSince = nil
                     pillFrame.Visible = true
+                elseif wasIndexMode ~= indexModeNow then
+                    wasIndexMode = indexModeNow
+                    currentTarget = nil
+                    isAimLocked = false
+                    lastStagePollAt = 0
+                    lastWatchFireAt = 0
+                    lastAutoIndexMaxStage = nil
+                    indexWatchOffset = 0
+                    lastIndexBatchSig = ""
+                    noIndexTargetSince = nil
                 end
                 pcall(function()
                     local now = os.clock()
@@ -1477,35 +1660,152 @@ return function(ctx)
                         return
                     end
 
-                    if lastSnipeStageSetting ~= States.snipeStage then
-                        lastSnipeStageSetting = States.snipeStage
-                        lastStagePollAt = 0
-                        watchOffset = 0
-                    end
+                    local indexMode = (States.autoIndex == true)
+                    local incompleteStages, totalEligible, unlockedEligible, missingEligible
+                    local activeIndexBatch = nil
+                    local indexFocusStage = nil
 
-                    local _, activeTiers = buildSelectedSet(States.selectedTiers)
-                    local filterSig = table.concat(activeTiers, ",") .. "|" .. tostring(States.snipeStage)
-                    if lastFilterSig ~= filterSig then
-                        lastFilterSig = filterSig
-                        lastStagePollAt = 0
-                        lastWatchFireAt = 0
-                        watchOffset = 0
-                    end
+                    if indexMode then
+                        local maxReachStage = Logic.GetMaxReachableStage()
+                        if lastAutoIndexMaxStage ~= nil and maxReachStage > lastAutoIndexMaxStage then
+                            local stMeta = Data.STAGES[maxReachStage]
+                            Notify(
+                                "Auto Index",
+                                string.format(
+                                    "Reach upgraded to Arena %d (%s) — hunting new index!",
+                                    maxReachStage,
+                                    stMeta and stMeta.name or tostring(maxReachStage)
+                                ),
+                                Colors.Success,
+                                4
+                            )
+                            lastIndexBatchSig = ""
+                            lastStagePollAt = 0
+                            noIndexTargetSince = nil
+                            indexWatchOffset = -1
+                        end
+                        lastAutoIndexMaxStage = maxReachStage
 
-                    if (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
-                        pollReachableStages()
+                        incompleteStages, totalEligible, unlockedEligible, missingEligible = Logic.GetIndexProgress(maxReachStage)
+                        if #incompleteStages == 0 then
+                            currentTarget = nil
+                            isAimLocked = false
+                            herdEntriesById = {}
+                            local stInfo = Data.STAGES[maxReachStage]
+                            if stInfo then
+                                updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
+                            end
+                            if maxReachStage < #Data.STAGES then
+                                updateSnipeHud(
+                                    string.format("Index Arena 1-%d Complete (%d/%d)!", maxReachStage, unlockedEligible, totalEligible),
+                                    Colors.Success,
+                                    string.format("Waiting for Arena %d reach... • Indexed: +%d", maxReachStage + 1, sessionCatchCount),
+                                    Colors.Electric
+                                )
+                            else
+                                updateSnipeHud(
+                                    string.format("All Arenas Complete (%d/%d)!", unlockedEligible, totalEligible),
+                                    Colors.Success,
+                                    string.format("100%% Indexed! • Session Indexed: +%d", sessionCatchCount),
+                                    Colors.Gold
+                                )
+                            end
+                            task.wait(0.3)
+                            return
+                        end
+
+                        if indexWatchOffset == -1 then
+                            indexWatchOffset = math.max(0, #incompleteStages - INDEX_BATCH_SIZE)
+                        elseif indexWatchOffset >= #incompleteStages or indexWatchOffset < 0 then
+                            indexWatchOffset = 0
+                        end
+
+                        activeIndexBatch = {}
+                        local inBatchSet = {}
+                        for i = 1, math.min(#incompleteStages, INDEX_BATCH_SIZE) do
+                            local idx = ((indexWatchOffset + i - 1) % #incompleteStages) + 1
+                            local stgNum = incompleteStages[idx]
+                            table.insert(activeIndexBatch, stgNum)
+                            inBatchSet[stgNum] = true
+                        end
+
+                        local maxDraw = (Herd_m and tonumber(Herd_m.MaxStagesDrawn)) or 6
+                        local watchPayload = {}
+                        for _, s in ipairs(activeIndexBatch) do
+                            table.insert(watchPayload, s)
+                        end
+                        local incompleteSet = {}
+                        for _, s in ipairs(incompleteStages) do
+                            incompleteSet[s] = true
+                        end
+                        for _, extra in ipairs({ maxReachStage, maxReachStage - 1 }) do
+                            if #watchPayload < maxDraw and extra >= 1 and incompleteSet[extra] and not inBatchSet[extra] then
+                                table.insert(watchPayload, extra)
+                                inBatchSet[extra] = true
+                            end
+                        end
+                        for _, s in ipairs(incompleteStages) do
+                            if #watchPayload >= maxDraw then break end
+                            if not inBatchSet[s] then
+                                table.insert(watchPayload, s)
+                                inBatchSet[s] = true
+                            end
+                        end
+
+                        indexFocusStage = activeIndexBatch[math.min(2, #activeIndexBatch)] or activeIndexBatch[1]
+                        local batchSig = table.concat(activeIndexBatch, ",") .. "|max" .. tostring(maxReachStage)
+
+                        if batchSig ~= lastIndexBatchSig then
+                            lastIndexBatchSig = batchSig
+                            local fInfo = Data.STAGES[indexFocusStage]
+                            if fInfo then
+                                updateScopeZoomForZ((fInfo.startZ + fInfo.endZ) * 0.5)
+                            end
+                            if HerdWatch then
+                                pcall(function() HerdWatch:FireServer(watchPayload) end)
+                            end
+                            lastWatchFireAt = os.clock()
+                            task.wait(0.55)
+                            if not States.autoIndex then return end
+                            pollStagesList(watchPayload)
+                        elseif (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
+                            if HerdWatch and (os.clock() - lastWatchFireAt) >= 2.4 then
+                                pcall(function() HerdWatch:FireServer(watchPayload) end)
+                                lastWatchFireAt = os.clock()
+                            end
+                            pollStagesList(watchPayload)
+                        end
+                        if not States.autoIndex then return end
+                    else
+                        if lastSnipeStageSetting ~= States.snipeStage then
+                            lastSnipeStageSetting = States.snipeStage
+                            lastStagePollAt = 0
+                            watchOffset = 0
+                        end
+
+                        local _, activeTiers = buildSelectedSet(States.selectedTiers)
+                        local filterSig = table.concat(activeTiers, ",") .. "|" .. tostring(States.snipeStage)
+                        if lastFilterSig ~= filterSig then
+                            lastFilterSig = filterSig
+                            lastStagePollAt = 0
+                            lastWatchFireAt = 0
+                            watchOffset = 0
+                        end
+
+                        if (os.clock() - lastStagePollAt) >= 0.6 or next(herdEntriesById) == nil then
+                            pollReachableStages()
+                        end
+                        if not States.autoSnipe then return end
                     end
-                    if not States.autoSnipe then return end
 
                     local best, bestCash, bestModel = selectBestTarget()
                     local remCooldown = math.max(0, nextAllowedShotAt - os.clock())
-                    local caughtSummary = string.format(
-                        "Caught: +%d ($%s)",
-                        sessionCatchCount,
-                        formatCompactCash(sessionCatchCash)
-                    )
+                    local caughtSummary = indexMode
+                        and string.format("Indexed: +%d ($%s)", sessionCatchCount, formatCompactCash(sessionCatchCash))
+                        or string.format("Caught: +%d ($%s)", sessionCatchCount, formatCompactCash(sessionCatchCash))
 
                     if best then
+                        noIndexTargetSince = nil
                         if not currentTarget or currentTarget.Id ~= best.Id then
                             currentTarget = best
                             isAimLocked = false
@@ -1518,12 +1818,21 @@ return function(ctx)
                         end
 
                         local shownName, tierName, tierColor = getAnimalDisplayMeta(best.Name)
-                        local topHud = string.format(
-                            "Target: %s [%s] • $%s",
-                            shownName,
-                            string.upper(tierName),
-                            formatCompactCash(bestCash)
-                        )
+                        local topHud = indexMode
+                            and string.format(
+                                "Index [%d/%d • %d left]: %s [Arena %d]",
+                                unlockedEligible or 0,
+                                totalEligible or 0,
+                                missingEligible or 0,
+                                shownName,
+                                tonumber(best.Stage) or 1
+                            )
+                            or string.format(
+                                "Target: %s [%s] • $%s",
+                                shownName,
+                                string.upper(tierName),
+                                formatCompactCash(bestCash)
+                            )
                         if remCooldown > 0.05 then
                             updateSnipeHud(
                                 topHud,
@@ -1596,34 +1905,67 @@ return function(ctx)
                     else
                         currentTarget = nil
                         isAimLocked = false
-                        local maxStage = Logic.GetSelectedStageIndex()
-                        local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
-                        local focusStage = maxStage
-                        if #activeTiers > 0 or not isAuto then
-                            local cands = getCandidateStagesForFilter(maxStage)
-                            local shouldRotate = (lastWatchFireAt > 0) and ((os.clock() - lastWatchFireAt) >= 1.5)
-                            local watchedPrimary = ensureFilteredStagesWatched(cands, shouldRotate)
-                            if watchedPrimary then
-                                focusStage = watchedPrimary
-                                lastStagePollAt = 0
-                            elseif cands[1] then
-                                focusStage = cands[1]
+                        if indexMode then
+                            noIndexTargetSince = noIndexTargetSince or os.clock()
+                            if indexFocusStage then
+                                local stInfo = Data.STAGES[indexFocusStage]
+                                if stInfo then
+                                    updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
+                                end
                             end
-                        end
+                            local batchStrs = {}
+                            for _, s in ipairs(activeIndexBatch or {}) do
+                                table.insert(batchStrs, tostring(s))
+                            end
+                            updateSnipeHud(
+                                string.format(
+                                    "Auto Index [Arena 1-%d] • %d/%d (%d left)",
+                                    lastAutoIndexMaxStage or 1,
+                                    unlockedEligible or 0,
+                                    totalEligible or 0,
+                                    missingEligible or 0
+                                ),
+                                Colors.Accent,
+                                (remCooldown > 0.05 and string.format("Cooldown %.1fs • ", remCooldown) or "")
+                                    .. string.format("Scanning Arena %s • %s", table.concat(batchStrs, ","), caughtSummary),
+                                remCooldown > 0.05 and Colors.Gold or Colors.Electric
+                            )
+                            if incompleteStages and #incompleteStages > INDEX_BATCH_SIZE and (os.clock() - noIndexTargetSince) >= 2.0 then
+                                indexWatchOffset = (indexWatchOffset + INDEX_BATCH_SIZE) % #incompleteStages
+                                noIndexTargetSince = nil
+                                lastIndexBatchSig = ""
+                            end
+                        else
+                            local _, activeTiers = buildSelectedSet(States.selectedTiers)
+                            local maxStage = Logic.GetSelectedStageIndex()
+                            local isAuto = (States.snipeStage or "Auto (Max Reach)") == "Auto (Max Reach)"
+                            local focusStage = maxStage
+                            if #activeTiers > 0 or not isAuto then
+                                local cands = getCandidateStagesForFilter(maxStage)
+                                local shouldRotate = (lastWatchFireAt > 0) and ((os.clock() - lastWatchFireAt) >= 1.5)
+                                local watchedPrimary = ensureFilteredStagesWatched(cands, shouldRotate)
+                                if watchedPrimary then
+                                    focusStage = watchedPrimary
+                                    lastStagePollAt = 0
+                                elseif cands[1] then
+                                    focusStage = cands[1]
+                                end
+                            end
 
-                        local stInfo = Data.STAGES[focusStage]
-                        if stInfo then
-                            updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
+                            local stInfo = Data.STAGES[focusStage]
+                            if stInfo then
+                                updateScopeZoomForZ((stInfo.startZ + stInfo.endZ) * 0.5)
+                            end
+                            local scanMsg = #activeTiers > 0
+                                and ("Scanning [" .. table.concat(activeTiers, ", ") .. "]...")
+                                or "Scanning reachable lanes..."
+                            updateSnipeHud(
+                                scanMsg,
+                                Colors.TextSecondary,
+                                (remCooldown > 0.05 and string.format("Cooldown %.1fs • ", remCooldown) or "") .. caughtSummary,
+                                remCooldown > 0.05 and Colors.Gold or Colors.Electric
+                            )
                         end
-                        local scanMsg = #activeTiers > 0
-                            and ("Scanning [" .. table.concat(activeTiers, ", ") .. "]...")
-                            or "Scanning reachable lanes..."
-                        updateSnipeHud(
-                            scanMsg,
-                            Colors.TextSecondary,
-                            (remCooldown > 0.05 and string.format("Cooldown %.1fs • ", remCooldown) or "") .. caughtSummary,
-                            remCooldown > 0.05 and Colors.Gold or Colors.Electric
-                        )
                     end
                 end)
                 task.wait(0.08)
