@@ -855,6 +855,7 @@ return function(ctx)
     end
 
     local _getupvalue = (debug and debug.getupvalue) or getupvalue
+    local _setupvalue = (debug and debug.setupvalue) or setupvalue
 
     local function getScopeInternalState()
         if not (_getupvalue and Scope_m and Scope_m.isActive) then return nil end
@@ -957,6 +958,103 @@ return function(ctx)
         return false
     end
 
+    local cachedHuntFireFn     = nil
+    local cachedHuntSeqIdx     = nil
+    local cachedHuntPendingIdx = nil
+    local localShotSeqFallback = 0
+
+    local function resolveHuntInternals()
+        if cachedHuntFireFn and cachedHuntSeqIdx then
+            return cachedHuntFireFn, cachedHuntSeqIdx, cachedHuntPendingIdx
+        end
+        local huntGui = playerGui and playerGui:FindFirstChild("Hunt")
+        local fireBtn = huntGui and huntGui:FindFirstChild("Fire")
+        if not (fireBtn and type(getconnections) == "function" and _getupvalue) then
+            return nil, nil, nil
+        end
+        local ok, conns = pcall(getconnections, fireBtn.Activated)
+        if not (ok and type(conns) == "table") then
+            return nil, nil, nil
+        end
+        for _, c in ipairs(conns) do
+            if type(c.Function) == "function" then
+                local hsIdx = nil
+                for i = 1, 28 do
+                    local uOk, val = pcall(_getupvalue, c.Function, i)
+                    if not uOk then break end
+                    if val == HerdShoot then
+                        hsIdx = i
+                        break
+                    end
+                end
+                if hsIdx and hsIdx > 1 then
+                    local sOk, sVal = pcall(_getupvalue, c.Function, hsIdx - 1)
+                    if sOk and type(sVal) == "number" then
+                        cachedHuntFireFn = c.Function
+                        cachedHuntSeqIdx = hsIdx - 1
+                        if hsIdx > 4 then
+                            local pOk, pVal = pcall(_getupvalue, c.Function, hsIdx - 4)
+                            if pOk and type(pVal) == "table" and rawget(pVal, "isAnimal") == nil and rawget(pVal, "spawn") == nil then
+                                cachedHuntPendingIdx = hsIdx - 4
+                            end
+                        end
+                        break
+                    end
+                end
+            end
+        end
+        return cachedHuntFireFn, cachedHuntSeqIdx, cachedHuntPendingIdx
+    end
+
+    local function clearHuntPendingCutscene(herdId)
+        local fn, _, pendingIdx = resolveHuntInternals()
+        if not (fn and pendingIdx and _getupvalue) then return end
+        local ok, tbl = pcall(_getupvalue, fn, pendingIdx)
+        if ok and type(tbl) == "table" and herdId ~= nil then
+            local entry = tbl[herdId]
+            if type(entry) == "table" and entry.model then
+                pcall(function() entry.model:Destroy() end)
+            end
+            tbl[herdId] = nil
+        end
+    end
+
+    local function nextHerdShootSeq()
+        local fn, seqIdx = resolveHuntInternals()
+        if fn and seqIdx and _getupvalue then
+            local ok, cur = pcall(_getupvalue, fn, seqIdx)
+            if ok and type(cur) == "number" then
+                local nxt = cur + 1
+                if _setupvalue then
+                    pcall(_setupvalue, fn, seqIdx, nxt)
+                end
+                localShotSeqFallback = nxt
+                return nxt
+            end
+        end
+        localShotSeqFallback = localShotSeqFallback + 1
+        return localShotSeqFallback
+    end
+
+    local function getCurrentUseLucky()
+        if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
+            local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
+            if okL and type(resL) == "boolean" then
+                return resL
+            end
+        end
+        return false
+    end
+
+    local function fireDirectHerdShoot(herdId, firePos)
+        local useLucky = getCurrentUseLucky()
+        local seq = nextHerdShootSeq()
+        if ShotFx and firePos then
+            pcall(function() ShotFx:FireServer(firePos) end)
+        end
+        pcall(function() HerdShoot:FireServer(herdId, useLucky, seq) end)
+    end
+
     local function triggerNativeHuntFire()
         local huntGui = playerGui and playerGui:FindFirstChild("Hunt")
         local fireBtn = huntGui and huntGui:FindFirstChild("Fire")
@@ -974,6 +1072,11 @@ return function(ctx)
                     return true
                 end
             end
+        end
+        local fn = resolveHuntInternals()
+        if type(fn) == "function" then
+            local ok = pcall(fn)
+            if ok then return true end
         end
         local vimOk, vim = pcall(game.GetService, game, "VirtualInputManager")
         local cam = workspace.CurrentCamera
@@ -1191,16 +1294,19 @@ return function(ctx)
         if #activeList > 0 then
             local tierMap = getTierStagesMap()
             local stageSet = {}
+            local hasSpecificTierStages = false
             for _, tierName in ipairs(activeList) do
-                if tierName == "Mystery" then
-                    for s = 1, maxStage do stageSet[s] = true end
-                elseif tierMap[tierName] then
+                if tierName ~= "Mystery" and tierMap[tierName] then
                     for s in pairs(tierMap[tierName]) do
                         if s <= maxStage then
                             stageSet[s] = true
+                            hasSpecificTierStages = true
                         end
                     end
                 end
+            end
+            if not hasSpecificTierStages and selectedSet["Mystery"] then
+                for s = 1, maxStage do stageSet[s] = true end
             end
             for s = maxStage, 1, -1 do
                 if stageSet[s] then
@@ -1854,51 +1960,41 @@ return function(ctx)
                         local cinematic = isCinematicSnipeMode()
 
                         if readyToFire then
+                            local modelReady = bestModel ~= nil and isAimLocked and isCameraRayHittingModel(bestModel)
                             if cinematic then
-                                local modelReady = bestModel ~= nil and isAimLocked and isCameraRayHittingModel(bestModel)
                                 if modelReady then
                                     shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
                                     lastCinematicFireAt = os.clock()
                                     nextAllowedShotAt = os.clock() + 1.1
                                     if not triggerNativeHuntFire() then
                                         local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
-                                        local useLucky = LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn and LuckySnipeSwitch_m.isOn() or false
-                                        if ShotFx then pcall(function() ShotFx:FireServer(firePos) end) end
-                                        pcall(function() HerdShoot:FireServer(best.Id, useLucky == true) end)
+                                        fireDirectHerdShoot(best.Id, firePos)
                                     end
                                 elseif elapsedLock >= 1.8 then
-                                    -- Fallback if 3D model hasn't streamed into HerdView yet so it never stalls
                                     local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
-                                    local useLucky = false
-                                    if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
-                                        local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
-                                        if okL and type(resL) == "boolean" then useLucky = resL end
-                                    end
                                     shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
-                                    if ShotFx then pcall(function() ShotFx:FireServer(firePos) end) end
                                     pulseHuntHitMarker(true)
                                     nextAllowedShotAt = os.clock() + 0.85
-                                    pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
+                                    fireDirectHerdShoot(best.Id, firePos)
                                 end
                             else
-                                local aimReady = isAimLocked or (elapsedLock >= 0.75)
-                                if aimReady then
-                                    local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
-                                    local useLucky = false
-                                    if LuckySnipeSwitch_m and LuckySnipeSwitch_m.isOn then
-                                        local okL, resL = pcall(LuckySnipeSwitch_m.isOn)
-                                        if okL and type(resL) == "boolean" then
-                                            useLucky = resL
-                                        end
-                                    end
-
+                                if modelReady then
                                     shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
-                                    if ShotFx then
-                                        pcall(function() ShotFx:FireServer(firePos) end)
+                                    nextAllowedShotAt = os.clock() + 0.85
+                                    if triggerNativeHuntFire() then
+                                        clearHuntPendingCutscene(best.Id)
+                                        pulseHuntHitMarker(true)
+                                    else
+                                        local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                                        pulseHuntHitMarker(true)
+                                        fireDirectHerdShoot(best.Id, firePos)
                                     end
+                                elseif elapsedLock >= 1.35 then
+                                    local firePos = currentAimPos or aimPos or Vector3.new(0, best.Y or 0, best.Z or 44)
+                                    shotStageByHerdId[best.Id] = tonumber(best.Stage) or Logic.GetSelectedStageIndex()
                                     pulseHuntHitMarker(true)
                                     nextAllowedShotAt = os.clock() + 0.85
-                                    pcall(function() HerdShoot:FireServer(best.Id, useLucky) end)
+                                    fireDirectHerdShoot(best.Id, firePos)
                                 end
                             end
                         end
